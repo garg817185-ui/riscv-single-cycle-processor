@@ -1,109 +1,139 @@
-# 32-bit Single-Cycle RISC-V Processor
+# 32-Bit Single-Cycle RISC-V Processor (RV32I)
 
-A fully modular, synthesizable, and simulation-verified 32-bit Single-Cycle RISC-V Processor
-implemented in Verilog-2001 HDL, targeting Xilinx Vivado.
+A modular, synthesizable **32-bit Single-Cycle RISC-V Processor** implemented from scratch in **Verilog-2001 HDL** and verified in **Xilinx Vivado XSIM**.
 
-## Project Overview
+Every instruction completes Fetch, Decode, Execute, Memory Access, and Write-Back within a single clock cycle (`CPI = 1`).
 
-| Property         | Value                        |
-|------------------|------------------------------|
-| Architecture     | RISC-V                       |
-| ISA              | RV32I (Integer Base, 32-bit) |
-| Processor Type   | Single-Cycle                 |
-| HDL              | Verilog-2001                 |
-| Simulator        | Xilinx Vivado XSIM           |
-| Target Tool      | Xilinx Vivado                |
+---
+
+## Highlights
+
+- **Pure Verilog-2001 RTL:** Clean combinational and synchronous hardware design with zero latch inference, no multi-driver conflicts, and no SystemVerilog dependencies.
+- **RV32I Instruction Subset:** Implements 9 core integer instructions across **R-Type**, **I-Type**, **S-Type**, and **B-Type** formats (`ADD`, `SUB`, `AND`, `OR`, `XOR`, `ADDI`, `LW`, `SW`, `BEQ`).
+- **32 × 32-bit Register File:** Dual asynchronous read ports (`rs1`, `rs2`), single synchronous write port (`rd`), and hardwired zero protection on `x0`.
+- **Modular Hierarchy:** 12 dedicated RTL modules separated into fetch, decode/control, execute, memory, branch, datapath integration, and top-level wrapper (`riscv_top`).
+- **Self-Checking Verification:** Unit testbenches for individual modules plus a full-system testbench (`riscv_top_tb.v`) running an 18-instruction machine-code program (`instructions.mem`) — **15/15 checks verified passing in Vivado XSIM**.
+
+---
 
 ## Supported Instructions
 
-| Instruction | Type   | Operation                        |
-|-------------|--------|----------------------------------|
-| ADD         | R-Type | rd = rs1 + rs2                   |
-| SUB         | R-Type | rd = rs1 - rs2                   |
-| AND         | R-Type | rd = rs1 & rs2                   |
-| OR          | R-Type | rd = rs1 | rs2                   |
-| XOR         | R-Type | rd = rs1 ^ rs2                   |
-| ADDI        | I-Type | rd = rs1 + imm                   |
-| LW          | I-Type | rd = Memory[rs1 + imm]           |
-| SW          | S-Type | Memory[rs1 + imm] = rs2          |
-| BEQ         | B-Type | if(rs1==rs2) PC = PC + offset    |
+| Instruction | Type | Opcode (`[6:0]`) | `funct3` (`[14:12]`) | `funct7` (`[31:25]`) | Operation |
+|---|---|---|---|---|---|
+| `ADD` | R-Type | `0110011` | `000` | `0000000` | `rd = rs1 + rs2` |
+| `SUB` | R-Type | `0110011` | `000` | `0100000` | `rd = rs1 - rs2` |
+| `AND` | R-Type | `0110011` | `111` | `0000000` | `rd = rs1 & rs2` |
+| `OR` | R-Type | `0110011` | `110` | `0000000` | `rd = rs1 \| rs2` |
+| `XOR` | R-Type | `0110011` | `100` | `0000000` | `rd = rs1 ^ rs2` |
+| `ADDI` | I-Type | `0010011` | `000` | — | `rd = rs1 + sext(imm)` |
+| `LW` | I-Type | `0000011` | `010` | — | `rd = Mem[rs1 + sext(imm)]` |
+| `SW` | S-Type | `0100011` | `010` | — | `Mem[rs1 + sext(imm)] = rs2` |
+| `BEQ` | B-Type | `1100011` | `000` | — | `if (rs1 == rs2) PC += sext(imm)` |
 
-## Folder Structure
+---
 
+## Processor Architecture
+
+```text
+         +------------------------------------------------------------------+
+         |                                                                  |
+         v                                                                  |
+      +------+     +--------+     +--------------+     +---------+     +-----------+
+      |  PC  |---->|  IMEM  |---->| Control Unit |     | Imm Gen |     |  Branch   |
+      +------+     +--------+     +--------------+     +---------+     |   Unit    |
+         ^             |                 |                  |          +-----------+
+         |             v                 v                  v                ^
+         |        +---------+       +---------+        +----------+          |
+         |        | RegFile |------>|  ALU    |------->| Data Mem |          |
+         |        | (32x32) |       | Control |        | (64x32)  |          |
+         |        +---------+       +---------+        +----------+          |
+         |             ^                 |                  |                |
+         |             |                 v                  v                |
+         |             +-----------[ Write-Back MUX ]<------+                |
+         |                                                                   |
+         +-------------------------------------------------------------------+
 ```
+
+The processor connects 11 functional blocks inside [`single_cycle_datapath.v`](rtl/single_cycle_datapath.v) and wraps them in [`riscv_top.v`](rtl/riscv_top.v):
+
+1. **Fetch:** `pc` holds the byte address; `instruction_memory` asynchronously fetches the 32-bit word (`addr[7:2]`, 64-word ROM initialized via `$readmemh`).
+2. **Decode & Register Read:** `control_unit` generates `reg_write`, `alu_src`, `alu_op`, `mem_write`, `mem_read`, `mem_to_reg`, and `branch`; `register_file` outputs `rs1`/`rs2` while `immediate_generator` sign-extends I/S/B-type immediates.
+3. **Execute:** `alu_control` decodes `alu_op`, `funct3`, and `funct7[5]`; the `ALUSrc` `mux` chooses between `rs2` and `imm_ext`; `alu` produces `alu_result` and `zero_flag`.
+4. **Memory & Write-Back:** `data_memory` (64 × 32-bit words) performs combinational reads (`LW`) and synchronous writes (`SW`); the `WriteBack` `mux` routes either `alu_result` or `read_data` back to `rd`.
+5. **Next PC:** `branch_unit` computes `PC + 4` and `PC + imm_ext` in parallel and selects the branch target when `branch & zero_flag` is asserted.
+
+For detailed port definitions, control signal truth tables, and instruction-by-instruction walkthroughs, see **[docs/architecture.md](docs/architecture.md)**.
+
+---
+
+## Repository Structure
+
+```text
 Single_Cycle_RISC_Processor/
-|
-+-- rtl/                        # All synthesizable Verilog RTL files
-|   +-- pc.v                    # Program Counter
-|   +-- instruction_memory.v    # Instruction Memory (ROM)
-|   +-- register_file.v         # 32x32 Register File
-|   +-- control_unit.v          # Main Control Unit
-|   +-- immediate_generator.v   # Immediate Sign Extender
-|   +-- alu.v                   # Arithmetic Logic Unit
-|   +-- alu_control.v           # ALU Control Decoder
-|   +-- data_memory.v           # Data Memory (RAM)
-|   +-- mux.v                   # 2-to-1 32-bit Multiplexer
-|   +-- branch_unit.v           # Branch Decision Logic
-|   +-- single_cycle_datapath.v # Complete Datapath Integration
-|   +-- riscv_top.v             # Top-Level Processor Module
-|
-+-- testbench/                  # Simulation testbenches
-|   +-- pc_tb.v                 # PC module testbench
-|   +-- alu_tb.v                # ALU module testbench
-|   +-- register_file_tb.v      # Register File testbench
-|   +-- riscv_top_tb.v          # Full processor testbench
-|
-+-- program/
-|   +-- instructions.mem        # Machine code loaded into Instruction Memory
-|
-+-- docs/
-|   +-- architecture.md         # Detailed architecture documentation
-|
-+-- README.md                   # This file
+├── rtl/
+│   ├── pc.v                      # Program Counter (synchronous reset)
+│   ├── instruction_memory.v      # 64x32-bit Instruction ROM ($readmemh)
+│   ├── register_file.v           # 32x32-bit Register File (x0 hardwired to 0)
+│   ├── control_unit.v            # Main Opcode Decoder
+│   ├── immediate_generator.v     # I-Type, S-Type, and B-Type Sign Extender
+│   ├── alu.v                     # 32-bit ALU (ADD, SUB, AND, OR, XOR + zero_flag)
+│   ├── alu_control.v             # Secondary ALU Operation Decoder
+│   ├── data_memory.v             # 64x32-bit Data RAM (LW async read, SW sync write)
+│   ├── mux.v                     # Parameterized 2:1 Multiplexer
+│   ├── branch_unit.v             # PC+4 / Branch Target Selection
+│   ├── single_cycle_datapath.v   # Complete 11-module Datapath Integration
+│   └── riscv_top.v               # Top-Level Processor Wrapper (clk, rst)
+├── testbench/
+│   ├── pc_tb.v                   # PC & Instruction Memory unit testbench
+│   ├── register_file_tb.v        # Register File unit testbench
+│   ├── imm_gen_tb.v              # Immediate Generator unit testbench
+│   ├── alu_tb.v                  # ALU & ALU Control unit testbench
+│   ├── control_unit_tb.v         # Control Unit & MUX unit testbench
+│   ├── data_mem_branch_tb.v      # Data Memory & Branch Unit testbench
+│   └── riscv_top_tb.v            # Full-processor self-checking testbench
+├── program/
+│   └── instructions.mem          # 64-word hex program (18 test instructions + NOPs)
+├── docs/
+│   └── architecture.md           # Architecture & module-level reference
+└── README.md
 ```
 
-## Vivado Simulation Instructions
+---
 
-### Step 1: Create a New Vivado Project
-1. Open Xilinx Vivado
-2. Click "Create Project" -> Next
-3. Set project name: `Single_Cycle_RISC_Processor`
-4. Select project location, click Next
-5. Choose "RTL Project", check "Do not specify sources at this time", click Next
-6. Select your FPGA part or choose "xc7a35tcpg236-1" (Artix-7) for simulation
-7. Click Finish
+## Verification & Simulation (Vivado XSIM)
 
-### Step 2: Add RTL Source Files
-1. In the Sources panel, click the "+" button
-2. Select "Add or Create Design Sources"
-3. Add all .v files from the `rtl/` folder
-4. Click Finish
+### Full-System Test (`riscv_top_tb.v`)
 
-### Step 3: Add Simulation Files
-1. Click "+" again -> "Add or Create Simulation Sources"
-2. Add all .v files from the `testbench/` folder
-3. Set `riscv_top_tb.v` as the top simulation module
-4. Click Finish
+The test program in [`program/instructions.mem`](program/instructions.mem) validates all 9 instructions and edge cases in one run:
 
-### Step 4: Run Simulation
-1. In the Flow Navigator, click "Run Simulation" -> "Run Behavioral Simulation"
-2. In the Tcl Console, check for compilation errors
-3. Add signals to waveform viewer
-4. Run for sufficient time (e.g., `run 1000ns`)
-5. Verify outputs match expected values
+- **Arithmetic & Logic:** `ADDI`, `ADD`, `SUB`, `AND`, `OR`, `XOR` (`x1`–`x8`, `x12`)
+- **Memory Round-Trip:** `SW` stores `x3` (`8`) and `x4` (`2`) to `mem[0]` and `mem[1]`; `LW` loads them back into `x9` and `x10`
+- **Branch Not-Taken:** `BEQ x1, x2, +8` (`5 != 3`) falls through to `ADDI x11, x0, 42` (`x11 = 42`)
+- **Branch Taken:** `BEQ x1, x12, +8` (`5 == 5`) skips `ADDI x13, x0, 99` and lands on `ADDI x13, x0, 100` (`x13 = 100`)
+- **`x0` Protection:** Verifies `x0` remains `0`
 
-## Development Phases
+### Running via Vivado XSIM CLI
 
-- [x] Phase 1: Architecture Analysis
-- [x] Phase 2: Folder Structure
-- [ ] Phase 3: PC + Instruction Memory
-- [ ] Phase 4: Register File + Immediate Generator
-- [ ] Phase 5: ALU + ALU Control
-- [ ] Phase 6: Control Unit + Multiplexers
-- [ ] Phase 7: Data Memory + Branch Logic
-- [ ] Phase 8: Single-Cycle Datapath Integration
-- [ ] Phase 9: Top-Level + Complete Testbench
-- [ ] Phase 10: Simulation, Debug, Verification
+> **Note:** If you clone this repository to a different location, update the `MEM_FILE` path in `rtl/riscv_top.v` and `testbench/riscv_top_tb.v` to your local `program/instructions.mem` path using forward slashes (`/`).
 
-## Author
-Built as a learning project for ECE students studying Computer Architecture.
+```bash
+xvlog rtl/*.v testbench/riscv_top_tb.v
+xelab riscv_top_tb -debug typical -s riscv_sim
+xsim riscv_sim -runall
+```
+
+In the **Vivado GUI**, add `rtl/*.v` as Design Sources, `testbench/riscv_top_tb.v` as Simulation Source (set as top), and run **Behavioral Simulation** (`restart; run 350ns` in the Tcl Console).
+
+### Sample Verification Output
+
+```text
+=============================================================
+   FINAL SUMMARY
+=============================================================
+   Total Checks  : 15
+   PASSED        : 15
+   FAILED        : 0
+
+   *** ALL TESTS PASSED! RISC-V PROCESSOR IS VERIFIED! ***
+=============================================================
+```
